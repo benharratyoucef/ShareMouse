@@ -25,6 +25,7 @@ Friend Module Native
     Friend Const WM_CLIPBOARDUPDATE As Integer = &H31D
 
     Friend Const VK_LBUTTON As Integer = &H1
+    Friend Const VK_ESCAPE As Integer = &H1B
     Friend Const VK_SCROLL As Integer = &H91
 
     Friend Const INPUT_MOUSE As UInteger = 0UI
@@ -43,6 +44,9 @@ Friend Module Native
 
     Friend Const KEYEVENTF_EXTENDEDKEY As UInteger = &H1UI
     Friend Const KEYEVENTF_KEYUP As UInteger = &H2UI
+
+    ''' <summary>وسم خاص لأحداثنا المُحقَنة داخلياً كي يتجاهلها خطاف shareMouse.</summary>
+    Friend ReadOnly OwnExtraInfo As IntPtr = New IntPtr(&H53584D44)
 
     <StructLayout(LayoutKind.Sequential)>
     Friend Structure NativePoint
@@ -185,12 +189,26 @@ Friend Module Native
     Friend Function SetProcessDPIAware() As Boolean
     End Function
 
+    <DllImport("user32.dll", SetLastError:=True)>
+    Friend Function SetLayeredWindowAttributes(hwnd As IntPtr, crKey As UInteger, bAlpha As Byte, dwFlags As UInteger) As Boolean
+    End Function
+
     ''' <summary>حقن حدث ماوس (أزرار/عجلة).</summary>
     Friend Sub InjectMouse(flags As UInteger, data As UInteger)
         Dim inp(0) As INPUT
         inp(0).type = INPUT_MOUSE
         inp(0).u.mi.dwFlags = flags
         inp(0).u.mi.mouseData = data
+        SendInput(1UI, inp, Marshal.SizeOf(GetType(INPUT)))
+    End Sub
+
+    ''' <summary>حقن حدث ماوس مُعلَّم بوسم داخلي يتجاهله الخطاف.</summary>
+    Friend Sub InjectMouseTagged(flags As UInteger, data As UInteger)
+        Dim inp(0) As INPUT
+        inp(0).type = INPUT_MOUSE
+        inp(0).u.mi.dwFlags = flags
+        inp(0).u.mi.mouseData = data
+        inp(0).u.mi.dwExtraInfo = OwnExtraInfo
         SendInput(1UI, inp, Marshal.SizeOf(GetType(INPUT)))
     End Sub
 
@@ -204,6 +222,20 @@ Friend Module Native
         If isUp Then f = f Or KEYEVENTF_KEYUP
         If isExtended Then f = f Or KEYEVENTF_EXTENDEDKEY
         inp(0).u.ki.dwFlags = f
+        SendInput(1UI, inp, Marshal.SizeOf(GetType(INPUT)))
+    End Sub
+
+    ''' <summary>حقن حدث لوحة مفاتيح مُعلَّم بوسم داخلي.</summary>
+    Friend Sub InjectKeyTagged(vk As Integer, scan As Integer, isUp As Boolean, isExtended As Boolean)
+        Dim inp(0) As INPUT
+        inp(0).type = INPUT_KEYBOARD
+        inp(0).u.ki.wVk = CUShort(vk And &HFFFF)
+        inp(0).u.ki.wScan = CUShort(scan And &HFFFF)
+        Dim f As UInteger = 0UI
+        If isUp Then f = f Or KEYEVENTF_KEYUP
+        If isExtended Then f = f Or KEYEVENTF_EXTENDEDKEY
+        inp(0).u.ki.dwFlags = f
+        inp(0).u.ki.dwExtraInfo = OwnExtraInfo
         SendInput(1UI, inp, Marshal.SizeOf(GetType(INPUT)))
     End Sub
 

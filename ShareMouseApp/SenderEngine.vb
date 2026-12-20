@@ -1,4 +1,5 @@
 Imports System.Collections.Concurrent
+Imports System.Diagnostics
 Imports System.IO
 Imports System.Net.Sockets
 Imports System.Runtime.InteropServices
@@ -21,6 +22,13 @@ Friend NotInheritable Class SenderEngine
     Public Event FileReceiveProgress(fileName As String, done As Long, total As Long)
     Public Event FileReceiveCompleted(fileName As String, savedPath As String)
     Public Event FileReceiveFailed(fileName As String, reason As String)
+    Public Event DragProgress(fileName As String, done As Long, total As Long)
+    Public Event DragCompleted(stagingDirectory As String)
+    Public Event DragFailed(reason As String)
+    Public Event DragBegin(id As Integer, count As Integer, totalBytes As Long, side As ScreenSide, ratio As Double)
+    Public Event DragCancelReceived(id As Integer)
+    Public Event ClipboardFilesCopied(paths As String())
+    Public Event ClipboardFilesReceived(paths As String(), stagingDir As String)
 
     Private Const ReturnMargin As Integer = 40
 
@@ -55,6 +63,10 @@ Friend NotInheritable Class SenderEngine
 
     Private ReadOnly fileSender As FileSender
     Private ReadOnly fileReceiver As FileReceiver
+    Private dragBridge As DragBridge
+    Private dragServer As DragTransferServer
+    Private dragNextId As Integer
+    Public Property MaxDragBytes As Long = 4294967296L
 
     Public Sub New()
         mouseProc = New HookProc(AddressOf MouseHook)
@@ -88,6 +100,16 @@ Friend NotInheritable Class SenderEngine
         ip = ipText
         side = s
         baseKey = Crypto.DeriveKey(code)
+        dragBridge = New DragBridge(ip, Wire.Port + Wire.DataPortOffset, baseKey, MaxDragBytes)
+        AddHandler dragBridge.Progress, Sub(n As String, d As Long, t As Long) RaiseEvent DragProgress(n, d, t)
+        AddHandler dragBridge.Completed, Sub() RaiseEvent DragCompleted(Nothing)
+        AddHandler dragBridge.Failed, Sub(r As String) RaiseEvent DragFailed(r)
+        DragBridge.CleanupOldStaging()
+        dragServer = New DragTransferServer(Wire.Port + Wire.DataPortOffset, baseKey, DragBridge.StagingRoot)
+        AddHandler dragServer.Progress, Sub(n As String, d As Long, t As Long) RaiseEvent DragProgress(n, d, t)
+        AddHandler dragServer.Completed, Sub(d As String) RaiseEvent DragCompleted(d)
+        AddHandler dragServer.Failed, Sub(r As String) RaiseEvent DragFailed(r)
+        dragServer.Start()
         running = True
         lastReturnTick = Environment.TickCount
         If Not StartHooks() Then
@@ -113,6 +135,12 @@ Friend NotInheritable Class SenderEngine
         signal.Set()
         fileSender.CancelAll("توقف الإرسال")
         fileReceiver.AbortPending("توقف الاستقبال")
+        If dragBridge IsNot Nothing Then dragBridge.Cancel()
+        If dragServer IsNot Nothing Then
+            dragServer.StopAll()
+            dragServer.Dispose()
+            dragServer = Nothing
+        End If
         If wasRunning Then RaiseEvent StatusChanged("⏹ متوقف.", 0)
     End Sub
 
@@ -126,6 +154,74 @@ Friend NotInheritable Class SenderEngine
     Public Sub SendFiles(paths As String())
         Dim ch = currentChannel
         fileSender.Enqueue(paths, connected AndAlso ch IsNot Nothing AndAlso ch.Alive)
+    End Sub
+
+    ''' <summary>يبدأ نقل ملفات السحب على قناة البيانات الثانية دون لمس قناة الماوس.</summary>
+    Public Sub SendDragFiles(paths As String())
+        If dragBridge Is Nothing Then Return
+        dragBridge.BeginSend(paths, Interlocked.Increment(dragNextId))
+    End Sub
+
+    ''' <summary>يرسل ملفات من الحافظة إلى الجهاز الثاني عبر القناة الثانية.</summary>
+    Public Sub SendClipboardFiles(paths As String())
+        If dragBridge Is Nothing Then Return
+        DragLog.Write("Clipboard files copy requested: " & paths.Length.ToString() & " files")
+        dragBridge.BeginSend(paths, Interlocked.Increment(dragNextId))
+    End Sub
+
+    ''' <summary>يُخطر الجهاز الآخر ويبدأ نقل قائمة ملفات التقطها شريط الحافة.</summary>
+    Public Sub BeginDragTransfer(paths As String(), edgeSide As ScreenSide, ratio As Double)
+        Dim ch = currentChannel
+        If Not connected OrElse ch Is Nothing OrElse Not ch.Alive OrElse dragBridge Is Nothing Then Return
+        Dim id = Interlocked.Increment(dragNextId)
+        Dim total As Long = 0
+        For Each p In paths
+            AddSize(p, total)
+        Next
+        Try
+            ch.Send(Wire.DragBegin(id, paths.Length, total, edgeSide, ratio))
+            DragLog.Write("DRAG_BEGIN sent id=" & id & " count=" & paths.Length & " bytes=" & total)
+            dragBridge.BeginSend(paths, id)
+            ' إلغاء سحب Explorer محلياً بنظافة مع ترك الزر الفيزيائي مضغوطاً للمستخدم.
+            Native.InjectKeyTagged(VK_ESCAPE, 0, False, False)
+            Native.InjectKeyTagged(VK_ESCAPE, 0, True, False)
+            Native.InjectMouseTagged(MOUSEEVENTF_LEFTUP, 0UI)
+        Catch ex As Exception
+            DragLog.Write("BeginDragTransfer: " & ex.Message)
+        End Try
+    End Sub
+
+    Private Shared Sub AddSize(path As String, ByRef total As Long)
+        If Directory.Exists(path) Then
+            For Each child In Directory.GetFileSystemEntries(path)
+                AddSize(child, total)
+            Next
+        ElseIf File.Exists(path) Then
+            total += New FileInfo(path).Length
+        End If
+    End Sub
+
+    Public Sub CancelDrag()
+        If dragBridge IsNot Nothing Then dragBridge.Cancel()
+        Dim ch = currentChannel
+        If connected AndAlso ch IsNot Nothing AndAlso ch.Alive Then
+            Try
+                ch.Send(Wire.DragCancel(0))
+            Catch ex As Exception
+                Debug.WriteLine(ex.Message)
+            End Try
+        End If
+    End Sub
+
+    Public Sub SendDragCancel(id As Integer)
+        Dim ch = currentChannel
+        If connected AndAlso ch IsNot Nothing AndAlso ch.Alive Then
+            Try
+                ch.Send(Wire.DragCancel(id))
+            Catch ex As Exception
+                Debug.WriteLine(ex.Message)
+            End Try
+        End If
     End Sub
 
     Private Function SendFileFrame(frame As Byte()) As Boolean
@@ -249,6 +345,14 @@ Friend NotInheritable Class SenderEngine
                         If p(0) = Wire.T_FILE_ERR Then fileSender.HandlePeerError(p)
                     Case Wire.T_FILE_ACK
                         fileSender.HandlePeerError(p)
+                    Case Wire.T_DRAG_BEGIN
+                        If p.Length >= 20 Then
+                            RaiseEvent DragBegin(Wire.DragId(p), Wire.DragCount(p), Wire.DragTotal(p), Wire.DragSide(p), Wire.DragRatio(p))
+                        End If
+                    Case Wire.T_DRAG_CANCEL
+                        dragBridge.Cancel()
+                        If dragServer IsNot Nothing Then dragServer.StopAll()
+                        RaiseEvent DragCancelReceived(Wire.DragId(p))
                 End Select
             End While
         Catch
@@ -343,6 +447,7 @@ Friend NotInheritable Class SenderEngine
     ''' <summary>يعيد True إذا يجب ابتلاع الحدث (عدم وصوله للنظام المحلي).</summary>
     Private Function HandleMouse(msg As Integer, h As MSLLHOOKSTRUCT) As Boolean
         If (h.flags And 1UI) <> 0UI Then Return False   ' حدث مُحقَن من برنامج آخر
+        If h.dwExtraInfo = Native.OwnExtraInfo Then Return False ' حقن داخلي مُعلَّم
         SyncLock stateLock
             If Not remoteActive Then
                 If msg = WM_MOUSEMOVE AndAlso connected AndAlso (Environment.TickCount - lastReturnTick) > 400 Then
@@ -405,6 +510,7 @@ Friend NotInheritable Class SenderEngine
 
     Private Function HandleKey(msg As Integer, k As KBDLLHOOKSTRUCT) As Boolean
         If (k.flags And &H10UI) <> 0UI Then Return False   ' مُحقَن
+        If k.dwExtraInfo = Native.OwnExtraInfo Then Return False ' حقن داخلي مُعلَّم
         SyncLock stateLock
             If Not remoteActive Then Return False
             Dim isUp = (msg = WM_KEYUP OrElse msg = WM_SYSKEYUP)

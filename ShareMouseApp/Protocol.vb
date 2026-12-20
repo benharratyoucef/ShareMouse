@@ -38,6 +38,10 @@ Friend Module Wire
     Friend Const T_FILE_END As Byte = 13    ' [13][id:4][sha256:32]
     Friend Const T_FILE_ERR As Byte = 14    ' [14][id:4][code:1][msg:UTF8...]
     Friend Const T_FILE_ACK As Byte = 15    ' [15][id:4][ackDone:8] تأكيد استلام شرائح (للتحكم في التدفق)
+    Friend Const T_DRAG_BEGIN As Byte = 16  ' [16][id:4][count:4][total:8][side:1][ratio:2]
+    Friend Const T_DRAG_CANCEL As Byte = 17 ' [17][id:4]
+    Friend Const T_DRAG_DROP As Byte = 18   ' [18][id:4] (محجوز للتوافق المستقبلي)
+    Friend Const DataPortOffset As Integer = 1
     Friend Const FileChunkSize As Integer = 65536
     Friend Const FileMaxNameBytes As Integer = 1024
 
@@ -190,6 +194,66 @@ Friend Module Wire
         If p Is Nothing OrElse p.Length < 13 Then Return -1
         Return BitConverter.ToInt64(p, 1)
     End Function
+
+    Friend Function DragBegin(id As Integer, count As Integer, totalBytes As Long, side As ScreenSide, ratio As Double) As Byte()
+        Dim b(19) As Byte   ' 1 type + 4 id + 4 count + 8 total + 1 side + 2 ratio = 20 bytes
+        b(0) = T_DRAG_BEGIN
+        Buffer.BlockCopy(BitConverter.GetBytes(id), 0, b, 1, 4)
+        Buffer.BlockCopy(BitConverter.GetBytes(count), 0, b, 5, 4)
+        Buffer.BlockCopy(BitConverter.GetBytes(totalBytes), 0, b, 9, 8)
+        b(17) = CByte(side)
+        Buffer.BlockCopy(BitConverter.GetBytes(RatioToUShort(ratio)), 0, b, 18, 2)
+        Return b
+    End Function
+
+    Friend Function DragCancel(id As Integer) As Byte()
+        Dim b(4) As Byte
+        b(0) = T_DRAG_CANCEL
+        Buffer.BlockCopy(BitConverter.GetBytes(id), 0, b, 1, 4)
+        Return b
+    End Function
+
+    Friend Function DragDrop(id As Integer) As Byte()
+        Dim b(4) As Byte
+        b(0) = T_DRAG_DROP
+        Buffer.BlockCopy(BitConverter.GetBytes(id), 0, b, 1, 4)
+        Return b
+    End Function
+
+    Friend ReadOnly Property DragId(p As Byte()) As Integer
+        Get
+            If p Is Nothing OrElse p.Length < 5 Then Return 0
+            Return BitConverter.ToInt32(p, 1)
+        End Get
+    End Property
+
+    Friend ReadOnly Property DragCount(p As Byte()) As Integer
+        Get
+            If p Is Nothing OrElse p.Length < 9 Then Return 0
+            Return BitConverter.ToInt32(p, 5)
+        End Get
+    End Property
+
+    Friend ReadOnly Property DragTotal(p As Byte()) As Long
+        Get
+            If p Is Nothing OrElse p.Length < 17 Then Return 0
+            Return BitConverter.ToInt64(p, 9)
+        End Get
+    End Property
+
+    Friend ReadOnly Property DragSide(p As Byte()) As ScreenSide
+        Get
+            If p Is Nothing OrElse p.Length < 18 Then Return ScreenSide.Right
+            Return CType(p(17), ScreenSide)
+        End Get
+    End Property
+
+    Friend ReadOnly Property DragRatio(p As Byte()) As Double
+        Get
+            If p Is Nothing OrElse p.Length < 20 Then Return 0.5
+            Return ReadRatio(p, 18)
+        End Get
+    End Property
 
     Friend Function ReadRatio(p As Byte(), offset As Integer) As Double
         Return BitConverter.ToUInt16(p, offset) / 10000.0

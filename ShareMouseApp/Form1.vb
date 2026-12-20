@@ -33,13 +33,31 @@ Public Class Form1
     Private clientStatusLevel As Integer = 0
     Private clipTimer As System.Windows.Forms.Timer
 
+    ' نقل السحب
+    Private chkDragTransfer As CheckBox
+    Private nudMaxDragGB As NumericUpDown
+    Private txtFallbackDir As TextBox
+    Private dragProgress As DragProgressForm
+    Private serverEdge As EdgeCatcher
+    Private clientEdge As EdgeCatcher
+    Private dragOwner As String = ""
+    Private dragPendingVirtual As Boolean = False
+    Private dragLastTick As Integer
+    Private dragLastDone As Long
+
+    ' نسخ ولصق الملفات عبر الحافظة
+    Private btnCopyFiles As Button
+    Private btnPasteFiles As Button
+    Private clipboardMonitorTimer As System.Windows.Forms.Timer
+    Private lastClipboardFileCount As Integer = 0
+
     ' أشرطة تقدم نقل الملفات (السيرفر والعميل)
     Private pbServerFile As ProgressBar
     Private lblServerFile As Label
     Private pbClientFile As ProgressBar
     Private lblClientFile As Label
 
-    ' قياس السرعة (بбайт/ثانية) لكل اتجاه
+    ' قياس السرعة (بايت/ثانية) لكل اتجاه
     Private fileLastTick As Integer = Environment.TickCount
     Private fileLastSent As Long = 0
     Private fileLastRecv As Long = 0
@@ -76,7 +94,10 @@ Public Class Form1
         End Using
         settings = AppSettings.Load()
         serverEng = New SenderEngine()
+        serverEng.MaxDragBytes = CLng(settings.MaxDragGB) * 1073741824L
         clientEng = New ReceiverEngine()
+        clientEng.MaxDragBytes = CLng(settings.MaxDragGB) * 1073741824L
+        DragBridge.CleanupOldStaging()
         overlay = New RemoteOverlay()
         badge = New RemoteBadge()
         SetupUI()
@@ -142,6 +163,45 @@ Public Class Form1
         AddHandler chkAuto.CheckedChanged, AddressOf AutoChanged
         AddRow(pnlMenu, chkAuto)
 
+        chkDragTransfer = New CheckBox()
+        chkDragTransfer.Text = "السماح بنقل الملفات بالسحب بين الشاشتين"
+        chkDragTransfer.AutoSize = True
+        chkDragTransfer.MaximumSize = New Size(contentW, 0)
+        chkDragTransfer.Checked = settings.AllowDragTransfer
+        AddHandler chkDragTransfer.CheckedChanged, AddressOf DragSettingsChanged
+        AddRow(pnlMenu, chkDragTransfer)
+
+        Dim maxPanel As New FlowLayoutPanel()
+        maxPanel.FlowDirection = FlowDirection.RightToLeft
+        maxPanel.AutoSize = True
+        maxPanel.WrapContents = False
+        maxPanel.Margin = New Padding(0, 4, 0, 0)
+        Dim maxLbl = Lbl("الحد الأقصى للحجم (GB):", True, 9.5F)
+        maxLbl.AutoSize = True
+        maxLbl.Dock = DockStyle.None
+        nudMaxDragGB = New NumericUpDown()
+        nudMaxDragGB.Minimum = 1
+        nudMaxDragGB.Maximum = 64
+        nudMaxDragGB.Value = Math.Max(1, Math.Min(64, settings.MaxDragGB))
+        nudMaxDragGB.Width = S(80)
+        AddHandler nudMaxDragGB.ValueChanged, AddressOf DragSettingsChanged
+        maxPanel.Controls.Add(maxLbl)
+        maxPanel.Controls.Add(nudMaxDragGB)
+        AddRow(pnlMenu, maxPanel)
+
+        AddRow(pnlMenu, Lbl("مجلد الاستلام الاحتياطي:", True))
+        txtFallbackDir = Txt()
+        txtFallbackDir.Text = settings.FallbackDir
+        txtFallbackDir.AllowDrop = False
+        AddHandler txtFallbackDir.Leave, AddressOf DragSettingsChanged
+        AddRow(pnlMenu, txtFallbackDir)
+
+        AddRow(pnlMenu, Lbl("تنبيه: الإفلات داخل برنامج يعمل كمسؤول يحتاج تشغيل ShareMouse كمسؤول أيضاً (UIPI).",
+                            False, 8.5F, Color.FromArgb(220, 38, 38)))
+        Dim btnVirtualTest = GhostButton("🧪 ابدأ سحب ملفات تجريبي")
+        AddHandler btnVirtualTest.Click, AddressOf ManualVirtualDragTest
+        AddRow(pnlMenu, btnVirtualTest)
+
         ' --- لوحة السيرفر ---
         pnlServer = NewPanel()
         pnlServer.Visible = False
@@ -166,6 +226,9 @@ Public Class Form1
         btnConnect = PrimaryButton("اتصال وتفعيل العبور", ColServer, 46)
         AddHandler btnConnect.Click, AddressOf ToggleServer
         AddRow(pnlServer, btnConnect)
+        btnCopyFiles = PrimaryButton("📋 نسخ الملفات من الحافظة وإرسالها", ColServer, 40)
+        AddHandler btnCopyFiles.Click, AddressOf CopyFilesFromClipboard
+        AddRow(pnlServer, btnCopyFiles)
         lblServerStatus = StatusPill()
         AddRow(pnlServer, lblServerStatus)
         pbServerFile = FileProgressBar()
@@ -207,6 +270,9 @@ Public Class Form1
         btnClientToggle = PrimaryButton("إيقاف الاستقبال", ColClient, 46)
         AddHandler btnClientToggle.Click, AddressOf ToggleClient
         AddRow(pnlClient, btnClientToggle)
+        btnPasteFiles = PrimaryButton("📋 لصق الملفات المستلمة في المجلد الحالي", ColClient, 40)
+        AddHandler btnPasteFiles.Click, AddressOf PasteFilesToClipboard
+        AddRow(pnlClient, btnPasteFiles)
         Dim back2 = GhostButton("→ رجوع")
         AddHandler back2.Click, AddressOf GoBack
         AddRow(pnlClient, back2)
@@ -433,6 +499,7 @@ Public Class Form1
             clientEng.StopAll()
             overlay.Close()
             badge.Close()
+            If dragProgress IsNot Nothing Then dragProgress.Close()
             tray.Visible = False
             tray.Dispose()
         Catch ex As Exception
@@ -470,6 +537,8 @@ Public Class Form1
     End Sub
 
     Private Sub GoBack(sender As Object, e As EventArgs)
+        If serverEdge IsNot Nothing Then serverEdge.StopWatcher()
+        If clientEdge IsNot Nothing Then clientEdge.StopWatcher()
         serverEng.StopAll()
         clientEng.StopAll()
         btnConnect.Text = "اتصال وتفعيل العبور"
@@ -495,11 +564,221 @@ Public Class Form1
         End Try
     End Sub
 
+    Private Sub DragSettingsChanged(sender As Object, e As EventArgs)
+        settings.AllowDragTransfer = chkDragTransfer.Checked
+        settings.MaxDragGB = CInt(nudMaxDragGB.Value)
+        If Not String.IsNullOrWhiteSpace(txtFallbackDir.Text) Then settings.FallbackDir = txtFallbackDir.Text.Trim()
+        settings.Save()
+        serverEng.MaxDragBytes = CLng(settings.MaxDragGB) * 1073741824L
+        clientEng.MaxDragBytes = serverEng.MaxDragBytes
+    End Sub
+
+    ' ====================================================================
+    '  نقل السحب: تقدم / استلام احتياطي / إلغاء
+    ' ====================================================================
+    Private Sub EnsureDragProgress(owner As String)
+        If dragProgress Is Nothing OrElse dragProgress.IsDisposed Then
+            dragProgress = New DragProgressForm()
+            AddHandler dragProgress.CancelRequested, Sub()
+                                                         If dragOwner = "server" Then
+                                                             serverEng.CancelDrag()
+                                                         ElseIf dragOwner = "client" Then
+                                                             clientEng.CancelDrag()
+                                                         End If
+                                                     End Sub
+        End If
+        dragOwner = owner
+        dragLastTick = Environment.TickCount
+        dragLastDone = 0
+        dragProgress.Arm()
+    End Sub
+
+    Private Sub OnDragProgress(owner As String, name As String, done As Long, total As Long)
+        UiPost(Sub()
+                   If dragProgress Is Nothing Then EnsureDragProgress(owner)
+                   Dim now = Environment.TickCount
+                   Dim speed As String = "قياس السرعة..."
+                   If now - dragLastTick >= 250 Then
+                       Dim delta = Math.Max(0L, done - dragLastDone)
+                       Dim bps = delta * 1000.0 / Math.Max(1, now - dragLastTick)
+                       speed = If(bps >= 1048576, (bps / 1048576.0).ToString("0.0") & " MB/s",
+                                  (bps / 1024.0).ToString("0") & " KB/s")
+                       dragLastTick = now
+                       dragLastDone = done
+                   End If
+                   dragProgress.UpdateProgress(done, total, speed)
+               End Sub)
+    End Sub
+
+    Private Sub OnDragCompleted(stagingDir As String)
+        UiPost(Sub()
+                   If dragProgress IsNot Nothing Then dragProgress.Finish()
+                   If stagingDir Is Nothing OrElse Not Directory.Exists(stagingDir) Then
+                       Notify("✅ اكتمل نقل الملفات إلى الجهاز الآخر.", ToolTipIcon.Info)
+                       Return
+                   End If
+                   ' سحب وهمي مرئي so المستخدم ينقل الملف إلى المكان الذي يريده على الجهاز الثاني.
+                   StartVirtualFrom(stagingDir)
+               End Sub)
+    End Sub
+
+    Private Sub StartVirtualFrom(stagingDir As String)
+        Dim paths As New List(Of String)()
+        Try
+            paths.AddRange(Directory.GetFileSystemEntries(stagingDir))
+        Catch ex As Exception
+            Notify("❌ تعذر قراءة الملفات المستلمة: " & ex.Message, ToolTipIcon.Warning)
+            Return
+        End Try
+        If paths.Count = 0 Then
+            SaveToFallback(stagingDir)
+            Return
+        End If
+        VirtualDrag.Begin(paths.ToArray(),
+                          Sub(effect)
+                              UiPost(Sub()
+                                         If effect = DragDropEffects.None Then
+                                             SaveToFallback(stagingDir)
+                                             Notify("ℹ️ لم يُفلت الملف في هدف؛ حُفظ في مجلد الاستلام الاحتياطي.", ToolTipIcon.Info)
+                                         Else
+                                             Notify("✅ أُفلت الملف في المكان الذي اخترته.", ToolTipIcon.Info)
+                                         End If
+                                     End Sub)
+                          End Sub)
+    End Sub
+
+    Private Sub SaveToFallback(stagingDir As String)
+        Try
+            Dim n = DragBridge.CopyToFallback(stagingDir, settings.FallbackDir)
+            Notify("✅ استُلمت " & n.ToString() & " ملف في: " & settings.FallbackDir, ToolTipIcon.Info)
+        Catch ex As Exception
+            Notify("❌ فشل الحفظ في مجلد الاستلام: " & ex.Message, ToolTipIcon.Warning)
+        End Try
+    End Sub
+
+    Private Sub ManualVirtualDragTest(sender As Object, e As EventArgs)
+        Try
+            Dim dir = Path.Combine(DragBridge.StagingRoot, "manual-test-" & Guid.NewGuid().ToString("N").Substring(0, 8))
+            Directory.CreateDirectory(dir)
+            File.WriteAllText(Path.Combine(dir, "sharemouse-test.txt"), "ShareMouse drag test")
+            VirtualDrag.Begin(New String() {Path.Combine(dir, "sharemouse-test.txt")},
+                              Sub(effect)
+                                  UiPost(Sub() Notify("🧪 نتيجة السحب التجريبي: " & effect.ToString(), ToolTipIcon.Info))
+                              End Sub)
+        Catch ex As Exception
+            Notify("❌ فشل اختبار السحب: " & ex.Message, ToolTipIcon.Warning)
+        End Try
+    End Sub
+
+    Private Sub OnDragFailed(reason As String)
+        UiPost(Sub()
+                   If dragProgress IsNot Nothing Then dragProgress.Finish()
+                   Notify("❌ فشل نقل السحب: " & reason, ToolTipIcon.Warning)
+               End Sub)
+    End Sub
+
+    Private Sub serverEng_DragProgress(name As String, done As Long, total As Long) Handles serverEng.DragProgress
+        OnDragProgress("server", name, done, total)
+    End Sub
+
+    Private Sub serverEng_DragCompleted(stagingDir As String) Handles serverEng.DragCompleted
+        OnDragCompleted(stagingDir)
+    End Sub
+
+    Private Sub serverEng_DragFailed(reason As String) Handles serverEng.DragFailed
+        OnDragFailed(reason)
+    End Sub
+
+    Private Sub serverEng_DragBegin(id As Integer, count As Integer, totalBytes As Long, side As ScreenSide, ratio As Double) Handles serverEng.DragBegin
+        dragPendingVirtual = True
+        EnsureDragProgress("server")
+    End Sub
+
+    Private Sub clientEng_DragProgress(name As String, done As Long, total As Long) Handles clientEng.DragProgress
+        OnDragProgress("client", name, done, total)
+    End Sub
+
+    Private Sub clientEng_DragCompleted(stagingDir As String) Handles clientEng.DragCompleted
+        OnDragCompleted(stagingDir)
+    End Sub
+
+    Private Sub clientEng_DragFailed(reason As String) Handles clientEng.DragFailed
+        OnDragFailed(reason)
+    End Sub
+
+    Private Sub clientEng_DragBegin(id As Integer, count As Integer, totalBytes As Long, side As ScreenSide, ratio As Double) Handles clientEng.DragBegin
+        dragPendingVirtual = True
+        EnsureDragProgress("client")
+    End Sub
+
+    ' ====================================================================
+    '  نسخ ولصق الملفات عبر الحافظة
+    ' ====================================================================
+    Private Sub CopyFilesFromClipboard(sender As Object, e As EventArgs)
+        If Not settings.AllowDragTransfer Then
+            Notify("⚠️ نقل الملفات معطل.", ToolTipIcon.Warning)
+            Return
+        End If
+        If Not serverEng.IsConnected Then
+            Notify("❌ غير متصل بالجهاز الثاني.", ToolTipIcon.Warning)
+            Return
+        End If
+        Try
+            Dim files = Clipboard.GetFileDropList()
+            If files Is Nothing OrElse files.Count = 0 Then
+                Notify("ℹ️ لا توجد ملفات في الحافظة.", ToolTipIcon.Info)
+                Return
+            End If
+            Dim paths As New List(Of String)()
+            For Each p In files
+                If System.IO.File.Exists(p) OrElse Directory.Exists(p) Then paths.Add(p)
+            Next
+            If paths.Count = 0 Then
+                Notify("ℹ️ لا توجد ملفات صالحة في الحافظة.", ToolTipIcon.Info)
+                Return
+            End If
+            serverEng.SendClipboardFiles(paths.ToArray())
+            Notify("📤 جاري إرسال " & paths.Count.ToString() & " ملف إلى الجهاز الثاني.", ToolTipIcon.Info)
+        Catch ex As Exception
+            Notify("❌ فشل نسخ الملفات: " & ex.Message, ToolTipIcon.Warning)
+        End Try
+    End Sub
+
+    Private Sub PasteFilesToClipboard(sender As Object, e As EventArgs)
+        If Not settings.AllowDragTransfer Then
+            Notify("⚠️ نقل الملفات معطل.", ToolTipIcon.Warning)
+            Return
+        End If
+        If Not clientEng.IsConnected Then
+            Notify("❌ غير متصل بالجهاز الثاني.", ToolTipIcon.Warning)
+            Return
+        End If
+        Try
+            Clipboard.Clear()
+            Notify("📋 تم مسح الحافظة. اسحب ملفات إلى الحافة لتشغيل السحب والإفلات، أو استخدم زر لصق لجلب ملفات من الجهاز الأول.", ToolTipIcon.Info)
+        Catch ex As Exception
+            Notify("❌ فشل مسح الحافظة: " & ex.Message, ToolTipIcon.Warning)
+        End Try
+    End Sub
+
+    Private Sub serverEng_ClipboardFilesCopied(paths As String()) Handles serverEng.ClipboardFilesCopied
+        Notify("📋 تم نسخ " & paths.Length.ToString() & " ملف من الحافظة للإرسال.", ToolTipIcon.Info)
+    End Sub
+
+    Private Sub clientEng_ClipboardFilesReceived(paths As String(), stagingDir As String) Handles clientEng.ClipboardFilesReceived
+        UiPost(Sub()
+                   Notify("📥 استلمت " & paths.Length.ToString() & " ملف من الجهاز الأول.", ToolTipIcon.Info)
+                   Dim n = DragBridge.CopyToFallback(stagingDir, settings.FallbackDir)
+                   Notify("✅ حُفظت " & n.ToString() & " ملف في: " & settings.FallbackDir, ToolTipIcon.Info)
+               End Sub)
+    End Sub
+
     ' ====================================================================
     '  السيرفر
     ' ====================================================================
     Private Sub ToggleServer(sender As Object, e As EventArgs)
         If serverEng.IsRunning Then
+            If serverEdge IsNot Nothing Then serverEdge.StopWatcher()
             serverEng.StopAll()
             btnConnect.Text = "اتصال وتفعيل العبور"
             Return
@@ -522,6 +801,15 @@ Public Class Form1
         settings.Save()
         btnConnect.Text = "إيقاف"
         serverEng.Start(ipText, code, CType(cmbSide.SelectedIndex, ScreenSide))
+        If serverEdge IsNot Nothing Then serverEdge.Dispose()
+        serverEdge = New EdgeCatcher(CType(cmbSide.SelectedIndex, ScreenSide))
+        AddHandler serverEdge.FilesCaptured, AddressOf serverEdge_FilesCaptured
+        serverEdge.StartWatcher()
+    End Sub
+
+    Private Sub serverEdge_FilesCaptured(paths As String(), side As ScreenSide, ratio As Double)
+        If Not settings.AllowDragTransfer Then Return
+        serverEng.BeginDragTransfer(paths, side, ratio)
     End Sub
 
     Private Sub serverEng_StatusChanged(text As String, level As Integer) Handles serverEng.StatusChanged
@@ -605,10 +893,23 @@ Public Class Form1
         UiPost(Sub()
                    If active Then
                        badge.ShowBadge("🖱  يتم التحكم بهذا الجهاز من السيرفر", ColClient)
+                       If clientEdge IsNot Nothing Then
+                           clientEdge.StopWatcher()
+                           clientEdge.Dispose()
+                       End If
+                       clientEdge = New EdgeCatcher(clientEng.ReturnEdgeSide)
+                       AddHandler clientEdge.FilesCaptured, AddressOf clientEdge_FilesCaptured
+                       clientEdge.StartWatcher()
                    Else
                        badge.Hide()
+                       If clientEdge IsNot Nothing Then clientEdge.StopWatcher()
                    End If
                End Sub)
+    End Sub
+
+    Private Sub clientEdge_FilesCaptured(paths As String(), side As ScreenSide, ratio As Double)
+        If Not settings.AllowDragTransfer Then Return
+        clientEng.BeginDragTransfer(paths, side, ratio)
     End Sub
 
     Private Sub clientEng_ClipboardRequested() Handles clientEng.ClipboardRequested

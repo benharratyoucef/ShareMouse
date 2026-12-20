@@ -10,6 +10,9 @@ Friend NotInheritable Class AppSettings
     Public OwnCode As String = ""       ' (العميل) الرمز الذي يعرضه
     Public Side As Integer = 0
     Public AutoStart As Boolean = False
+    Public AllowDragTransfer As Boolean = True
+    Public MaxDragGB As Integer = 4
+    Public FallbackDir As String = ""
 
     Private Shared ReadOnly FilePath As String = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ShareMouse", "settings.ini")
@@ -30,6 +33,9 @@ Friend NotInheritable Class AppSettings
                         Case "owncode" : s.OwnCode = v
                         Case "side" : Integer.TryParse(v, s.Side)
                         Case "autostart" : s.AutoStart = (v = "1")
+                        Case "allowdrag" : s.AllowDragTransfer = (v <> "0")
+                        Case "maxdraggb" : Integer.TryParse(v, s.MaxDragGB)
+                        Case "fallbackdir" : s.FallbackDir = v
                     End Select
                 Next
             End If
@@ -37,6 +43,10 @@ Friend NotInheritable Class AppSettings
         End Try
         If s.Side < 0 OrElse s.Side > 3 Then s.Side = 0
         If s.OwnCode = "" Then s.OwnCode = NewCode()
+        If s.MaxDragGB < 1 OrElse s.MaxDragGB > 64 Then s.MaxDragGB = 4
+        If String.IsNullOrWhiteSpace(s.FallbackDir) Then
+            s.FallbackDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "ShareMouse Received")
+        End If
         Return s
     End Function
 
@@ -45,7 +55,9 @@ Friend NotInheritable Class AppSettings
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath))
             File.WriteAllLines(FilePath, New String() {
                 "role=" & Role, "targetip=" & TargetIP, "paircode=" & PairCode, "owncode=" & OwnCode,
-                "side=" & Side, "autostart=" & If(AutoStart, "1", "0")}, Encoding.UTF8)
+                "side=" & Side, "autostart=" & If(AutoStart, "1", "0"),
+                "allowdrag=" & If(AllowDragTransfer, "1", "0"), "maxdraggb=" & MaxDragGB.ToString(),
+                "fallbackdir=" & FallbackDir}, Encoding.UTF8)
         Catch
         End Try
     End Sub
