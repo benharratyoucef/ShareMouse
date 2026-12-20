@@ -12,3 +12,6 @@ build-*/
 *.zip
 Thumbs.db
 .DS_Store
+
+# Local backups
+.opencode-backup/
