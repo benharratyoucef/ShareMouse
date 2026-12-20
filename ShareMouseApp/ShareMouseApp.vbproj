@@ -1,11 +1,17 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net45</TargetFramework>
     <RootNamespace>ShareMouseApp</RootNamespace>
-    <StartupObject>Sub Main</StartupObject>
+    <AssemblyName>ShareMouseApp</AssemblyName>
+    <StartupObject>ShareMouseApp.Program</StartupObject>
     <UseWindowsForms>true</UseWindowsForms>
+    <MyType>WindowsForms</MyType>
+    <RemoveIntegerChecks>true</RemoveIntegerChecks>
+    <LangVersion>latest</LangVersion>
+    <Prefer32Bit>false</Prefer32Bit>
+    <PlatformTarget>AnyCPU</PlatformTarget>
   </PropertyGroup>
 
   <ItemGroup>

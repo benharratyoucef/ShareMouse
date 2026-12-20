@@ -1,7 +1,14 @@
-[Bb]in/
+﻿[Bb]in/
 [Oo]bj/
 .vs/
 *.user
 *.suo
 *.userosscache
 *.sln.doccache
+
+# Local build artifacts
+build-*/
+**/build-*/
+*.zip
+Thumbs.db
+.DS_Store

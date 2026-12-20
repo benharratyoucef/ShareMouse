@@ -1,11 +1,34 @@
-﻿Friend Module Program
+Imports System.Threading
+
+Friend Module Program
 
     <STAThread()>
     Friend Sub Main(args As String())
-        Application.SetHighDpiMode(HighDpiMode.SystemAware)
-        Application.EnableVisualStyles()
-        Application.SetCompatibleTextRenderingDefault(False)
-        Application.Run(New Form1)
+        ' إحداثيات حقيقية (بكسل فعلي) على كل الأجهزة مهما كان تكبير الشاشة
+        Try
+            Native.SetProcessDPIAware()
+        Catch
+        End Try
+
+        Dim createdNew As Boolean = False
+        Using mtx As New Mutex(True, "ShareMouseApp.SingleInstance.v2", createdNew)
+            If Not createdNew Then
+                MessageBox.Show("البرنامج يعمل بالفعل (ابحث عن أيقونته بجانب الساعة).", "ShareMouse",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information)
+                Return
+            End If
+            Application.EnableVisualStyles()
+            Application.SetCompatibleTextRenderingDefault(False)
+            Try
+                Native.timeBeginPeriod(1UI)
+            Catch
+            End Try
+            Application.Run(New Form1)
+            Try
+                Native.timeEndPeriod(1UI)
+            Catch
+            End Try
+        End Using
     End Sub
 
 End Module
